@@ -943,13 +943,15 @@ def get_json_with_headers(url: str, headers: dict[str, str]) -> dict[str, Any]:
   return payload if isinstance(payload, dict) else {}
 
 
-def openai_oauth() -> tuple[str, str]:
-  """The ChatGPT access token and account id opencode is signed in with.
+def openai_oauth_candidates() -> list[tuple[str, str]]:
+  """Candidate ChatGPT (access_token, account_id) pairs in priority order.
 
   Connecting Codex in opencode's TUI stores an OAuth credential in opencode's
   own database, not in ~/.codex, so a machine can have a working Codex
-  subscription and still look logged out to the Codex CLI.
+  subscription and still look logged out to the Codex CLI. If opencode's token
+  has expired, fall back to ~/.codex/auth.json instead of failing.
   """
+  candidates: list[tuple[str, str]] = []
   db = database_path()
   if db.is_file():
     conn = None
@@ -976,12 +978,21 @@ def openai_oauth() -> tuple[str, str]:
           access = str(credential.get("access") or "").strip()
           metadata = credential.get("metadata") if isinstance(credential.get("metadata"), dict) else {}
           if access:
-            return access, str(metadata.get("accountID") or "").strip()
+            candidates.append((access, str(metadata.get("accountID") or "").strip()))
 
   # A `codex login` on this machine is the same account by another door.
   auth = read_json(Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")) / "auth.json")
   tokens = auth.get("tokens") if isinstance(auth.get("tokens"), dict) else {}
-  return str(tokens.get("access_token") or "").strip(), str(tokens.get("account_id") or "").strip()
+  codex_access = str(tokens.get("access_token") or "").strip()
+  codex_account = str(tokens.get("account_id") or "").strip()
+  if codex_access and all(existing != codex_access for existing, _ in candidates):
+    candidates.append((codex_access, codex_account))
+  return candidates
+
+
+def openai_oauth() -> tuple[str, str]:
+  candidates = openai_oauth_candidates()
+  return candidates[0] if candidates else ("", "")
 
 
 def openai_reset_expiry(access: str, account: str) -> str:
@@ -1168,11 +1179,24 @@ def fetch_openai_limits() -> tuple[dict[str, Any], str]:
   These are the same windows the Codex CLI calls its own: `codex` is the client,
   OpenAI is the account, and the card is named for the account.
   """
-  access, account = openai_oauth()
-  if not access:
+  candidates = openai_oauth_candidates()
+  if not candidates:
     return {}, "Connect Codex in opencode, or run `codex login`, to read its limits."
 
-  payload = get_json(CHATGPT_USAGE_URL, access, account)
+  payload = None
+  access = ""
+  account = ""
+  last_error: OpencodeError | None = None
+  for cand_access, cand_account in candidates:
+    try:
+      payload = get_json(CHATGPT_USAGE_URL, cand_access, cand_account)
+      access, account = cand_access, cand_account
+      break
+    except OpencodeError as error:
+      last_error = error
+  if payload is None:
+    assert last_error is not None
+    raise last_error
   rate = payload.get("rate_limit") if isinstance(payload, dict) else None
   if not isinstance(rate, dict):
     return {}, "Codex returned no rate limit information"
